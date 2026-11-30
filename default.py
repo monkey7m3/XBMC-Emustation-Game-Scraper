@@ -126,7 +126,7 @@ def image_ok(path):
                 w,h=struct.unpack('>II',head[16:24])
                 if not w or not h: return False
                 f.seek(-12,2)
-                return f.read(12)==b'\x00\x00\x00\x00IEND\xaeB`\x82' 
+                return f.read(12)==b'\x00\x00\x00\x00IEND\xaeB`\x82'
             if head.startswith(b'\xff\xd8\xff'):
                 f.seek(-2,2); return f.read(2)==b'\xff\xd9'
     except (IOError,OSError,ValueError): pass
