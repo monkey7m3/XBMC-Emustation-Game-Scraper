@@ -1,0 +1,42 @@
+# Xbox runtime settings and secrets
+settings.json
+**/settings.json
+*.log
+*.old.log
+*.pyo
+*.pyc
+__pycache__/
+*.bak
+*.tmp
+*.part
+*.cache
+resume.json
+repair.log
+cacert.pem
+
+# Provider caches and extracted data
+cache/
+**/cache/
+lbidx*/
+*.dat
+launchbox.zip
+Metadata.zip
+
+# Local content
+roms/
+media/
+*.iso
+*.chd
+*.cue
+*.ccd
+*.img
+*.sub
+*.bin
+*.zip
+*.7z
+
+# Editor and OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
