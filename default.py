@@ -148,3 +148,153 @@ class Client:
     def request(self,url,params=None):
         if params is not None:
             p=dict(devid=self.c['devid'],devpassword=self.c['devpassword'],softname='EmustationScraper',output='json',ssid=self.c['user'],sspassword=self.c['password']); p.update(params)
+            url+='?'+urlencode(dict((k,v.encode('utf-8') if isinstance(v,unicode) else v) for k,v in p.items()))
+        if urlsplit(url).scheme!='https': raise APIError('HTTPS required')
+        if not hasattr(ssl,'create_default_context'): raise APIError('Python has no verified TLS context support')
+        try:
+            ctx=self.ctx or ssl.create_default_context()
+            # Optional CA bundle copied by user, if system trust store is absent.
+            ca=os.path.join(os.path.dirname(__file__),'cacert.pem')
+            if os.path.isfile(ca): ctx.load_verify_locations(ca)
+            self.ctx=ctx
+            self.trace('HTTPS open: '+urlsplit(url).netloc)
+            return urlopen(Request(url,headers={'User-Agent':'EmustationScraper/0.6'}),timeout=15,context=ctx)
+        except HTTPError as e:
+            e.close()
+            if e.code==404: raise Missing('HTTP 404')
+            raise APIError('HTTP %s (check credentials, quota or service)'%e.code)
+        except Exception as e:
+            # Avoid logging URLs containing credentials.
+            raise APIError('HTTPS failed: '+type(e).__name__+'; check TLS, CA and clock')
+    def api(self,endpoint,p):
+        f=self.request(BASE+endpoint+'.php',p)
+        try: data=f.read(4*1024*1024+1)
+        finally: f.close()
+        if len(data)>4*1024*1024: raise APIError('API response too large')
+        try: return json.loads(data.decode('utf-8')).get('response',{})
+        except Exception: raise APIError('Invalid API response; check credentials or quota')
+    def match(self,system,path,cancel,choose):
+        name=os.path.basename(path); sid=SYSTEMS[system]
+        if self.c['matching']=='hash' and os.path.splitext(name)[1].lower().lstrip('.') not in DISC|{'7z'}:
+            p=hashes(path,cancel); p['systemeid']=sid; p['romtype']='rom'
+            try:
+                g=self.api('jeuInfos',p).get('jeu')
+                if g: return g
+            except Missing: pass
+        title=re.sub(r'\([^)]*\)|\[[^]]*\]',' ',os.path.splitext(name)[0]).strip()
+        title=re.sub(r'\s+',' ',title)
+        r=self.api('jeuRecherche',dict(systemeid=sid,recherche=title)); games=r.get('jeux',[])
+        if isinstance(games,dict): games=[games]
+        exact=[g for g in games if any(norm(clean(n))==norm(title) for n in g.get('noms',[]))]
+        if len(exact)==1: selected=exact[0]
+        elif choose and games:
+            i=choose([pick(g.get('noms',[]),'region',self.c['region']) or str(g.get('id')) for g in games]); selected=games[i] if i>=0 else None
+        else: selected=None
+        if not selected: raise Missing('No unambiguous match')
+        return self.api('jeuInfos',dict(systemeid=sid,gameid=selected['id'])).get('jeu') or selected
+    def download(self,url,path,cancel,video=False):
+        mkdir(os.path.dirname(path)); tmp=os.path.join(os.path.dirname(path),'ss_download.tmp'); converted=tmp+'.jpg'; size=0; start=time.time(); f=self.request(url)
+        try:
+            with open(tmp,'wb') as out:
+                while True:
+                    cancel(); deadline(start,120); b=f.read(16384); deadline(start,120)
+                    if not b: break
+                    size+=len(b)
+                    if size>(80 if video else 4)*1024*1024: raise APIError('Media exceeds size limit')
+                    out.write(b)
+            f.close(); self.trace('Download complete: %d bytes'%size)
+            with open(tmp,'rb') as inp: head=inp.read(16)
+            if video:
+                if head[4:8]!=b'ftyp': raise APIError('Not an MP4 video')
+            elif not (head.startswith(b'\xff\xd8\xff') or head.startswith(b'\x89PNG\r\n\x1a\n')): raise APIError('Not JPEG or PNG artwork')
+            if not video and not image_ok(tmp): raise APIError('Invalid or incomplete image')
+            if not video and self.c.get('convert_png',False) and head.startswith(artwork.PNG):
+                self.trace('PNG conversion start'); artwork.convert(tmp,converted,cancel); self.trace('PNG conversion complete')
+            source=converted if os.path.exists(converted) else tmp
+            if not video and not image_ok(source): raise APIError('Invalid image output')
+            cancel(); replace_media(source,path)
+            self.trace('Installed '+('converted JPEG' if source==converted else 'original bytes'))
+        finally:
+            f.close()
+            if os.path.exists(tmp): os.remove(tmp)
+            if os.path.exists(converted): os.remove(converted)
+
+class App:
+    def __init__(self):
+        self.d=xbmcgui.Dialog(); self.root=xbmc.translatePath('Special://root/'); self.home=os.path.join(self.root,'emustation'); self.store=os.path.dirname(__file__); self.config=os.path.join(self.store,'settings.json'); self.log=os.path.join(self.store,'last.log'); self.c=DEFAULT.copy()
+        if os.path.isfile(self.config): self.c.update(json.loads(read(self.config).decode('utf-8')))
+        self.rom=self.path('Custom_Roms_Path','roms'); self.media=self.path('Custom_Media_Path','media'); self.syn=os.path.join(self.home,'synopsis')
+    def path(self,key,default):
+        return xbmc.getInfoLabel('Skin.String('+key+')') if xbmc.getCondVisibility('Skin.String('+key+')') else os.path.join(self.home,default)
+    def save(self): write(self.config,json.dumps(self.c).encode('utf-8'))
+    def keyboard(self,key,secret=False):
+        k=xbmc.Keyboard(self.c[key],key,secret); k.doModal()
+        if k.isConfirmed(): self.c[key]=k.getText(); self.save()
+    def settings(self):
+        keys=['provider','fallback','fallback_artwork','fallback_metadata','user','password','devid','devpassword','region','language','matching','overwrite','convert_png','metadata','batch_size','pause_seconds','min_free_mb']+[x[0] for x in MEDIA]
+        while True:
+            labels=[k+': '+('********' if self.c[k] and k in ('password','devpassword') else str(self.c[k])) for k in keys]
+            i=self.d.select('Scraper settings',labels)
+            if i<0: return
+            k=keys[i]
+            if isinstance(self.c[k],bool): self.c[k]=not self.c[k]; self.save()
+            elif k=='provider':
+                choices=['libretro','launchbox','automatic','screenscraper']; n=self.d.select('Provider',choices)
+                if n>=0: self.c[k]=choices[n]; self.save()
+            elif k=='matching': self.c[k]='name' if self.c[k]=='hash' else 'hash'; self.save()
+            elif k in ('batch_size','pause_seconds','min_free_mb'):
+                old=self.c[k]; self.keyboard(k)
+                try:
+                    if not 0<=int(self.c[k])<=10000: raise ValueError()
+                except ValueError: self.c[k]=old; self.save()
+            else: self.keyboard(k,k in ('password','devpassword'))
+    def systems(self): return sorted(s for s in SYSTEMS if os.path.isdir(os.path.join(self.rom,s)))
+    def jobs(self,s):
+        folder=os.path.join(self.rom,s); out=[]; names=os.listdir(folder)
+        n64={}
+        if s=='n64':
+            try:
+                tree=ET.parse(os.path.join(self.home,'gamelists',s,'gamelist.xml'))
+                for item in tree.iter('item'):
+                    thumb=item.findtext('thumbnail') or ''
+                    for click in item.findall('onclick'):
+                        m=re.search(r'launcher\.py,[^,]+,(.*?)-CRC-[^,]*,,',click.text or '')
+                        if m: n64[m.group(1).lower()]=os.path.splitext(thumb)[0]
+            except Exception: pass
+        for name in sorted(names):
+            path=os.path.join(folder,name); stem,ext=os.path.splitext(name.lower()); ext=ext.lstrip('.')
+            if not os.path.isfile(path) or ext not in EXT: continue
+            if s in ('psx','segacd') and ext not in DISC: continue
+            if s in ('psx','segacd') and ext=='iso' and any(x.lower()==stem+'.cue' for x in names): continue
+            key=n64.get(name.lower()) if s=='n64' else stem
+            if not key or len(key)>38 or '/' in key or '\\' in key: continue
+            out.append((s,path,key))
+        return out
+    def targets(self,s,path,key):
+        if self.c['metadata']:
+            yield ('metadata',os.path.join(self.syn,ALIASES.get(s,s),key+'.txt'))
+        for folder,kind in MEDIA:
+            if self.c[folder]: yield (kind,os.path.join(self.media,s,folder,key+('.mp4' if folder=='videos' else '.jpg')))
+    def run(self,jobs,manual=False,restore=False):
+        if self.c['provider']=='screenscraper' and (not self.c['devid'] or not self.c['devpassword']):
+            self.d.ok('ScreenScraper','Enter authorized developer credentials in Settings first.'); return
+        p=xbmcgui.DialogProgress(); p.create('Game scraper','Preparing'); counts=dict(done=0,skipped=0,missing=0,errors=0,identified=0,incomplete=0,unidentified=0,files=0); lines=DiskLog(self.log); client=Client(self.c); client.trace=lines.append; public=Public(client,os.path.join(self.store,'cache'),self.c)
+        def cancel():
+            if p.iscanceled(): raise Stop()
+            m=memory()
+            if m is not None and m<int(self.c['min_free_mb']):
+                lines.append('Low memory: %s MB'%m); raise Stop()
+        def index_progress(stage,percent,records):
+            lines.append('%s: %s%%, %s records, free MB=%s'%(stage,percent,records,memory()))
+            p.update(percent,stage,'%s records processed'%records,'First build only; Cancel to stop')
+        public.progress=index_progress
+        checkpoint=os.path.join(self.store,'resume.json')
+        signature=hashlib.sha1(repr((jobs,restore,self.c['provider'],self.c['convert_png'],self.c['overwrite'],self.c['metadata'],self.c['fallback'],self.c['fallback_artwork'],self.c['fallback_metadata'],[x for x in MEDIA if self.c[x[0]]])).encode('utf-8')).hexdigest(); offset=0
+        if os.path.isfile(checkpoint):
+            try:
+                saved=json.loads(read(checkpoint).decode('utf-8'))
+                if saved['signature']==signature and 0<saved['index']<len(jobs) and self.d.yesno('Resume scrape','Resume at game %d?'%(saved['index']+1)): offset=saved['index']
+            except Exception: pass
+        try:
+            for i in range(offset,len(jobs)):
+                s,path,key=jobs[i]
