@@ -298,3 +298,152 @@ class App:
         try:
             for i in range(offset,len(jobs)):
                 s,path,key=jobs[i]
+                write(checkpoint,json.dumps(dict(signature=signature,index=i)).encode('utf-8'))
+                if int(self.c['batch_size'])>0 and counts['done']+counts['missing']+counts['errors']>=int(self.c['batch_size']):
+                    lines.append('Batch limit reached; resume available'); break
+                lines.append('START %s/%s free MB=%s'%(s,os.path.basename(path),memory()))
+                cancel(); name=os.path.basename(path); p.update(int(100*i/max(1,len(jobs))),s,name,'Matching game')
+                targets=[(kind,dest) for kind,dest in self.targets(s,path,key) if (restore and dest.endswith('.jpg') and os.path.isfile(dest)) or (not restore and (self.c['overwrite'] or not os.path.isfile(dest) or (dest.endswith('.jpg') and not image_ok(dest))))]
+                if not targets: counts['skipped']+=1; continue
+                try:
+                    def choose(labels): return self.d.select('Select matching game',labels)
+                    selector=choose if manual else None
+                    mode=self.c['provider']; order=['libretro','launchbox'] if mode=='automatic' else [mode]
+                    if self.c['fallback'] and mode!='screenscraper':
+                        for provider in ('libretro','launchbox'):
+                            if provider not in order: order.append(provider)
+                        if self.c['devid'] and self.c['devpassword']: order.append('screenscraper')
+                    pending=list(targets); matched=False; supplied=0; errors=[]; crc=None; identified=None
+                    for provider in order:
+                        if not pending: break
+                        eligible=[(k,d) for k,d in pending if provider==order[0] or self.c['fallback_metadata' if k=='metadata' else 'fallback_artwork']]
+                        if not eligible: continue
+                        if provider=='libretro' and all(k=='metadata' for k,d in eligible): continue
+                        cancel(); lines.append('Provider start: '+provider); p.update(int(100*i/max(1,len(jobs))),s,name,provider)
+                        try:
+                            if provider=='screenscraper':
+                                g=client.match(s,path,cancel,selector)
+                            elif provider=='libretro':
+                                if self.c['matching']=='hash' and os.path.splitext(name)[1].lower().lstrip('.') not in DISC|{'7z'}:
+                                    crc=hashes(path,cancel)['crc']
+                                g=public.libretro(s,name,crc,cancel,selector)
+                            else: g=public.launchbox(s,name,cancel,selector,identified)
+                            if provider=='libretro': lines.append(s+'/'+name+': '+getattr(public,'diagnostic','No DAT diagnostics'))
+                            if not g:
+                                lines.append(provider+': no selected game'); continue
+                            matched=True
+                            if provider=='libretro': identified=g['name']
+                            lines.append(provider+': identified '+g['name'] if provider!='screenscraper' else provider+': identified game')
+                            for kind,dest in eligible:
+                                cancel()
+                                try:
+                                    if kind=='metadata':
+                                        if provider=='libretro': continue
+                                        if provider=='screenscraper': data=synopsis(g,name,self.c)
+                                        else:
+                                            fields=[('Name',g['name']),('Filename',name),('Release Year',g['year']),('Developer',g['developer']),('Publisher',g['publisher']),('Genre',g['genre']),('Players',g['players'])]
+                                            data=('\n'.join(k+': '+clean(v) for k,v in fields)+'\n_________________________\n'+g['description']+'\n').encode('utf-8')
+                                        write(dest,data)
+                                    else:
+                                        url=media_url(g,kind,self.c['region']) if provider=='screenscraper' else g['urls'].get(kind)
+                                        if not url: continue
+                                        try:
+                                            lines.append('Download start: '+kind+' -> '+dest)
+                                            client.download(g.get('mirror',{}).get(kind) or url,dest,cancel,kind=='video')
+                                        except (Missing,APIError):
+                                            mirror=url if g.get('mirror',{}).get(kind) else None
+                                            if not mirror: raise
+                                            lines.append('GitHub download failed; trying thumbnail server')
+                                            client.download(mirror,dest,cancel,kind=='video')
+                                        lines.append(provider+': saved '+kind+' to '+dest)
+                                    pending.remove((kind,dest)); supplied+=1
+                                except Missing as e: lines.append(provider+': '+kind+' unavailable ('+str(e)+')'); continue
+                                except APIError as e: errors.append(provider+': '+str(e)); lines.append(errors[-1])
+                        except Stop: raise
+                        except Missing as e: lines.append(provider+': database or lookup '+str(e)); continue
+                        except Exception as e: errors.append(provider+': '+str(e) if isinstance(e,APIError) else provider+': '+type(e).__name__)
+                    counts['identified' if matched else 'unidentified']+=1
+                    if matched and pending: counts['incomplete']+=1
+                    counts['files']+=supplied
+                    if not supplied:
+                        if errors: raise APIError('; '.join(errors))
+                        raise Missing('Identified game but no requested media retrieved' if matched else 'No game identified')
+                    unavailable=[k for k,d in pending]
+                    if errors: lines.extend(errors)
+                    counts['done']+=1; lines.append(s+'/'+name+': matched; unavailable '+','.join(unavailable))
+                except Missing as e: counts['missing']+=1; lines.append(s+'/'+name+': '+str(e))
+                except APIError as e:
+                    counts['errors']+=1; lines.append(s+'/'+name+': '+str(e))
+                except Stop: raise
+                except Exception as e: counts['errors']+=1; lines.append(s+'/'+name+': '+type(e).__name__)
+                gc.collect(); lines.append('END free MB=%s'%memory()); time.sleep(max(0,min(10,float(self.c['pause_seconds']))))
+            else:
+                if os.path.exists(checkpoint): os.remove(checkpoint)
+        except Stop: lines.append('Cancelled or low memory')
+        finally: p.close()
+        self.d.ok('Scrape results','Matched %(done)s / skipped %(skipped)s'%counts,'Identified %(identified)s / unidentified %(unidentified)s'%counts,'Incomplete %(incomplete)s / files %(files)s / errors %(errors)s'%counts)
+        if counts['done'] and self.d.yesno('Refresh game lists','Open existing ROM scanner now?'):
+            xbmc.executebuiltin('RunScript(special://emustation_scripts/create_rom_lists.py,manual,0)'); return True
+    def repair(self):
+        systems=self.systems(); n=self.d.select('Restore artwork: select system',systems)
+        if n<0: return
+        s=systems[n]
+        if not self.d.yesno('Restore original artwork',s,'Replace existing enabled artwork from provider?','Includes custom artwork; missing downloads leave files intact.'): return
+        old=self.c['convert_png']; self.c['convert_png']=False
+        try: return self.run(self.jobs(s),restore=True)
+        finally: self.c['convert_png']=old
+    def install(self):
+        # Use native scripts menu as primary entry; optional favourite XML registration.
+        path=xbmc.translatePath('special://profile/favourites.xml'); cmd='RunScript('+os.path.join(self.store,'default.py')+')'
+        if os.path.isfile(path):
+            original=read(path); tree=ET.fromstring(original)
+            backup=os.path.join(os.path.dirname(path),'favourites.scraper.bak')
+            if not os.path.exists(backup): write(backup,original)
+        else: tree=ET.Element('favourites')
+        if not any(x.text==cmd for x in tree.findall('favourite')):
+            ET.SubElement(tree,'favourite',{'name':'Game Scraper'}).text=cmd; write(path,ET.tostring(tree,encoding='utf-8'))
+        self.d.ok('Game scraper','Favourite added. Restart dashboard to reload favourites.','Scripts menu remains available.')
+    def main(self):
+        while True:
+            i=self.d.select('Game Scraper',['Scrape all supported systems','Scrape selected system','Scrape individual game','Scraper settings','Test connection','View last results','Add dashboard favourite','Restore original artwork (system)','Retry incomplete games (system)','Exit'])
+            if i<0 or i==9: return
+            if i==7:
+                if self.repair(): return
+                continue
+            if i==3: self.settings(); continue
+            if i==4:
+                try:
+                    client=Client(self.c)
+                    if self.c['provider']=='screenscraper': client.api('ssuserInfos',{})
+                    else:
+                        url='https://gamesdb.launchbox-app.com/Metadata.zip' if self.c['provider']=='launchbox' else 'https://raw.githubusercontent.com/libretro/libretro-database/master/README.md'
+                        response=client.request(url); response.close()
+                    self.d.ok('Connection','HTTPS request successful')
+                except Exception as e: self.d.ok('Connection failed',str(e))
+                continue
+            if i==5:
+                if os.path.isfile(self.log): self.d.select('Last results',read(self.log).decode('utf-8').splitlines()[-100:])
+                else: self.d.ok('Last results','No scrape yet')
+                continue
+            if i==6: self.install(); continue
+            systems=self.systems()
+            if not systems: self.d.ok('Game scraper','No supported ROM folders found'); continue
+            if i==0: jobs=[j for s in systems for j in self.jobs(s)]
+            else:
+                n=self.d.select('Select system',systems)
+                if n<0: continue
+                jobs=self.jobs(systems[n])
+                if i==2 and jobs:
+                    n=self.d.select('Select game',[os.path.basename(j[1]) for j in jobs])
+                    if n<0: continue
+                    jobs=[jobs[n]]
+            if not jobs: self.d.ok('Game scraper','No eligible games. Scan N64 games first.'); continue
+            if i==8:
+                old=self.c['overwrite']; self.c['overwrite']=False
+                try:
+                    if self.run(jobs): return
+                finally: self.c['overwrite']=old
+            elif self.run(jobs,i==2): return
+if __name__=='__main__' and xbmc:
+    try: App().main()
+    except Exception as e: xbmcgui.Dialog().ok('Game scraper error',type(e).__name__,'Check xbmc.log or configuration.')
